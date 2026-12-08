@@ -149,7 +149,7 @@ class ClassifierWindow(QMainWindow):
                                   self.filter_review.currentText(),self.untagged.isChecked(),self.search.text())
     def filter_changed(self,*args):
         if self.syncing: return
-        self.commit_tags(); self.refresh_media()
+        if self.commit_tags(): self.refresh_media()
     def clear_filters(self):
         self.syncing=True
         for n in range(self.filter_tags.count()): self.filter_tags.item(n).setCheckState(Qt.CheckState.Unchecked)
@@ -208,7 +208,7 @@ class ClassifierWindow(QMainWindow):
 
     def row_selected(self,index):
         if not self.syncing and index>=0:
-            self.commit_tags(); self.select(index)
+            if self.commit_tags(): self.select(index)
     def navigate(self,delta):
         if not self.rows: return
         if self.commit_tags(): self.select(max(0,min(len(self.rows)-1,self.strip.currentRow()+delta)))

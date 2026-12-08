@@ -40,7 +40,7 @@ def graph_data(catalog,focus=None,search=''):
 def calculate_layout(nodes,edges,cached):
     positions={key:cached[key] for key in nodes if key in cached}
     tag_keys=[key for key,node in nodes.items() if node['kind']=='tag']
-    radius=max(280,len(tag_keys)*35)
+    radius=max(150,len(tag_keys)*35)
     for n,key in enumerate(tag_keys):
         positions.setdefault(key,(math.cos(n/max(1,len(tag_keys))*math.tau)*radius,math.sin(n/max(1,len(tag_keys))*math.tau)*radius))
     links=defaultdict(list)
@@ -52,7 +52,9 @@ def calculate_layout(nodes,edges,cached):
         x=sum(p[0] for p in neighbors)/len(neighbors) if neighbors else 0
         y=sum(p[1] for p in neighbors)/len(neighbors) if neighbors else radius+300
         seed=int(hashlib.sha256(key.encode()).hexdigest()[:12],16)
-        angle=(seed%10000)/10000*math.tau; distance=130+(seed%800)
+        angle=(seed%10000)/10000*math.tau
+        spread=max(80,min(800,round(math.sqrt(len(nodes))*20)))
+        distance=100+(seed%spread)
         positions[key]=(x+math.cos(angle)*distance,y+math.sin(angle)*distance)
     # Spatially bucketed collision separation avoids an N-squared force simulation.
     movable=[k for k in nodes if k not in cached]
@@ -135,7 +137,10 @@ class TagGraph(QWidget):
         self.scene.setSceneRect(self.scene.itemsBoundingRect().adjusted(-80,-80,80,80)); self.fit()
         self.label.setText(f'{len(nodes)} nodes • {len(edges)} links • thumbnails load only in view')
     def fit(self):
-        if self.nodes: self.view.fitInView(self.scene.sceneRect(),Qt.AspectRatioMode.KeepAspectRatio)
+        if self.nodes:
+            self.view.fitInView(self.scene.sceneRect(),Qt.AspectRatioMode.KeepAspectRatio)
+            if len(self.nodes)<50 and self.view.transform().m11()<.5:
+                self.view.scale(.5/self.view.transform().m11(),.5/self.view.transform().m11())
     def clicked(self,kind,identity):
         if kind=='media': self.media_selected.emit(identity)
         else:

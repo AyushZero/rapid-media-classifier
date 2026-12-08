@@ -27,3 +27,34 @@ def test_keyboard_tags_commit_before_next(tmp_path):
         wait(app,lambda:w.canvas.image is not None)
         assert paths[0].exists()
     finally: w.close()
+
+
+def test_graph_navigation_and_background_copy(tmp_path):
+    from rapid_classifier.copy_export import selection
+    app=QApplication.instance() or QApplication([])
+    source=tmp_path/'original.png'; Image.new('RGB',(100,100),'green').save(source)
+    w=ClassifierWindow(tmp_path/'catalog.sqlite'); w.catalog.import_paths([source]); w.refresh_media(); w.show()
+    try:
+        tag=w.catalog.create_tag('Friends'); w.catalog.assign(w.item.id,[tag]); w.refresh_tags()
+        identity=w.item.id; w.show_graph(); wait(app,lambda:len(w.graph.nodes)==2)
+        w.graph.clicked('tag',tag); wait(app,lambda:len(w.rows)==1)
+        w.graph.clicked('media',identity); assert w.body.currentIndex()==0 and w.item.id==identity
+        w.start_copy(selection(w.catalog,w.query_rows()),tmp_path/'export')
+        wait(app,lambda:w.export_cancel is None)
+        assert (tmp_path/'export/original.png').read_bytes()==source.read_bytes()
+        w.input.setText('invalid/name'); errors=[]; w.error=errors.append
+        w.review_next(); assert errors and w.input.text()=='invalid/name'
+    finally: w.input.clear(); w.close()
+
+
+def test_native_video_review(tmp_path):
+    from rapid_classifier.media import binary,run
+    app=QApplication.instance() or QApplication([])
+    video=tmp_path/'motion.mp4'
+    run([binary('ffmpeg'),'-v','error','-f','lavfi','-i','testsrc2=size=96x64:rate=30:duration=2','-c:v','libx264',str(video)])
+    w=ClassifierWindow(tmp_path/'catalog.sqlite'); w.catalog.import_paths([video]); w.refresh_media(); w.show()
+    try:
+        wait(app,lambda:w.player.duration()>0); w.play_pause()
+        wait(app,lambda:w.player.position()>100 and w.canvas.image is not None)
+        w.player.pause(); w.seek(500); wait(app,lambda:w.player.position()>=900)
+    finally: w.close()
