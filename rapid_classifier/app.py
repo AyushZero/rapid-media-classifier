@@ -1,11 +1,13 @@
 import sys
+import threading
 from pathlib import Path
 from PySide6.QtCore import Qt,QUrl,QTimer,QThreadPool,QEvent,QSize
 from PySide6.QtGui import QPixmap,QIcon
 from PySide6.QtMultimedia import QMediaPlayer,QAudioOutput,QVideoSink
 from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QLabel,
     QFileDialog,QMessageBox,QLineEdit,QComboBox,QCheckBox,QListWidget,QListWidgetItem,QScrollArea,
-    QCompleter,QSizePolicy,QAbstractSpinBox,QSlider,QDialog,QFormLayout,QDialogButtonBox,QStackedWidget)
+    QCompleter,QSizePolicy,QAbstractSpinBox,QSlider,QDialog,QFormLayout,QDialogButtonBox,QStackedWidget,QProgressBar)
+from .copy_export import selection,copy_selection
 from .catalog import Catalog
 from .model import PHOTOS,VIDEOS,discover
 from .media import read_photo,video_frame
@@ -20,6 +22,7 @@ class ClassifierWindow(QMainWindow):
         self.setWindowTitle('Rapid Media Classifier'); self.resize(1380,820)
         self.catalog=Catalog(path or Path(__file__).resolve().parent.parent/'.state/catalog.sqlite')
         self.item=None; self.rows=[]; self.syncing=False; self.jobs=set(); self.icons={}; self.thumb_pending=set(); self.epoch=0
+        self.export_cancel=None; self.closing=False
         self.pool=QThreadPool(self); self.pool.setMaxThreadCount(2)
         self.loader=PreviewLoader(self); self.loader.ready.connect(self.preview_ready)
         self.player=QMediaPlayer(self); self.audio=QAudioOutput(self); self.player.setAudioOutput(self.audio)
@@ -36,6 +39,7 @@ class ClassifierWindow(QMainWindow):
         for text,fn in [('Import folder',self.import_folder),('Add files',self.add_files),('Open catalog',self.open_catalog),('New catalog',self.new_catalog)]: top.addWidget(button(text,fn))
         top.addStretch(); root.addLayout(top)
         self.topbar=top
+        top.addWidget(button('Export current selection',self.export_selection))
         self.body=QStackedWidget(); root.addWidget(self.body,1)
         review=QWidget(); middle=QHBoxLayout(review)
         self.canvas=Canvas(); self.canvas.message='Import media to start tagging'
@@ -68,6 +72,9 @@ class ClassifierWindow(QMainWindow):
         self.strip.currentRowChanged.connect(self.row_selected); root.addWidget(self.strip)
         self.footer=QLabel('Tags save automatically. Originals are never renamed or moved.'); root.addWidget(self.footer)
         self.root_layout=root
+        self.export_progress=QProgressBar(); root.addWidget(self.export_progress); self.export_progress.hide()
+        self.cancel_export=button('Cancel copy',lambda:self.export_cancel.set() if self.export_cancel else None)
+        root.addWidget(self.cancel_export); self.cancel_export.hide()
         self.graph=TagGraph(self.catalog); self.body.addWidget(self.graph)
         self.graph.media_selected.connect(self.graph_media); self.graph.tag_selected.connect(self.graph_tag)
         self.topbar.addWidget(button('Tag graph',self.show_graph)); self.topbar.addWidget(button('Review',lambda:self.body.setCurrentIndex(0)))
@@ -117,7 +124,7 @@ class ClassifierWindow(QMainWindow):
         return [self.tag_list.item(n).data(Qt.ItemDataRole.UserRole) for n in range(self.tag_list.count()) if self.tag_list.item(n).checkState()==Qt.CheckState.Checked]
 
     def commit_tags(self,reviewed=None):
-        if not self.item: return
+        if not self.item: return True
         chosen=set(self.selected_tags()); text=self.input.text().strip()
         try:
             paths={v.casefold():k for k,v in self.catalog.tag_paths().items()}
@@ -128,7 +135,8 @@ class ClassifierWindow(QMainWindow):
             self.catalog.assign(self.item.id,chosen,reviewed)
             if reviewed is not None: self.item.reviewed=reviewed
             self.input.clear(); self.refresh_tags(); self.update_labels()
-        except Exception as exc: self.error(exc)
+            return True
+        except Exception as exc: self.error(exc); return False
 
     def tag_checked(self,entry):
         if not self.syncing and self.item: self.catalog.assign(self.item.id,self.selected_tags())
@@ -203,10 +211,11 @@ class ClassifierWindow(QMainWindow):
             self.commit_tags(); self.select(index)
     def navigate(self,delta):
         if not self.rows: return
-        self.commit_tags(); self.select(max(0,min(len(self.rows)-1,self.strip.currentRow()+delta)))
+        if self.commit_tags(): self.select(max(0,min(len(self.rows)-1,self.strip.currentRow()+delta)))
     def review_next(self):
         if not self.item: return
-        index=self.strip.currentRow(); self.commit_tags(True)
+        index=self.strip.currentRow()
+        if not self.commit_tags(True): return
         next_id=self.rows[index+1]['id'] if index+1<len(self.rows) else self.item.id
         self.refresh_media(next_id)
     def update_labels(self):
@@ -278,6 +287,38 @@ class ClassifierWindow(QMainWindow):
             if Path(path).exists(): self.error('Choose a new catalog filename.'); return
             self.switch_catalog(path)
 
+    def export_selection(self):
+        if self.export_cancel or not self.commit_tags(): return
+        records=selection(self.catalog,self.query_rows())
+        if not records: self.error('No files match the current filters.'); return
+        destination=QFileDialog.getExistingDirectory(self,'Copy unchanged originals to folder')
+        if not destination: return
+        dialog=QDialog(self); dialog.setWindowTitle('Review exact copy selection'); dialog.resize(800,520)
+        layout=QVBoxLayout(dialog); label=QLabel(f'Copy {len(records)} originals to {destination}\nExisting files are kept; duplicate names receive a suffix.'); label.setWordWrap(True); layout.addWidget(label)
+        listing=QListWidget(); listing.addItems([r['original_path']+'  |  '+', '.join(r['tags']) for r in records]); layout.addWidget(listing)
+        actions=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+        actions.button(QDialogButtonBox.StandardButton.Ok).setText('Copy these files')
+        actions.accepted.connect(dialog.accept); actions.rejected.connect(dialog.reject); layout.addWidget(actions)
+        if dialog.exec(): self.start_copy(records,destination)
+
+    def start_copy(self,records,destination):
+        self.export_cancel=threading.Event(); cancel=self.export_cancel
+        self.export_progress.setRange(0,len(records)); self.export_progress.setValue(0); self.export_progress.show(); self.cancel_export.show()
+        task=Task(lambda:None)
+        task.fn=lambda:copy_selection(records,destination,cancel,task.signals.progress.emit)
+        def finished(result):
+            self.export_cancel=None
+            if self.closing: return
+            self.export_progress.hide(); self.cancel_export.hide()
+            rows,manifest=result; failures=sum(bool(r['error']) for r in rows)
+            self.statusBar().showMessage(f'Copied {sum(bool(r["exported_path"]) for r in rows)} files; {failures} failures. Manifest: {manifest}',30000)
+        def failed(error):
+            self.export_cancel=None; self.export_progress.hide(); self.cancel_export.hide()
+            if not self.closing: self.error(error)
+        self.jobs.add(task); task.signals.result.connect(finished); task.signals.error.connect(failed)
+        task.signals.progress.connect(lambda n,total,name,eta:self.export_progress.setValue(n))
+        task.signals.done.connect(lambda:self.jobs.discard(task)); self.pool.start(task)
+
     def eventFilter(self,watched,event):
         if event.type()!=QEvent.Type.KeyPress or QApplication.activeModalWidget() or not self.isActiveWindow(): return super().eventFilter(watched,event)
         if isinstance(QApplication.focusWidget(),(QLineEdit,QComboBox,QAbstractSpinBox,QSlider)): return super().eventFilter(watched,event)
@@ -286,6 +327,8 @@ class ClassifierWindow(QMainWindow):
         if event.key() in actions: actions[event.key()](); return True
         return super().eventFilter(watched,event)
     def closeEvent(self,event):
+        self.closing=True
+        if self.export_cancel: self.export_cancel.set()
         self.graph.stop()
         self.commit_tags(); self.thumb_timer.stop(); self.player.stop(); self.player.setSource(QUrl()); self.loader.stop(); self.pool.clear(); self.pool.waitForDone()
         QApplication.instance().removeEventFilter(self); event.accept()

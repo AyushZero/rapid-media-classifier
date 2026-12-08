@@ -143,12 +143,17 @@ class TagGraph(QWidget):
             self.tag_selected.emit(identity); self.reload()
     def load_visible(self):
         if not self.isVisible(): return
+        if self.view.transform().m11()<.3:
+            for node in self.nodes.values():
+                if node.image is not None: node.image=None; node.update()
+            return
         viewport=self.view.mapToScene(self.view.viewport().rect()).boundingRect()
         visible={key for key,node in self.nodes.items() if node.data['kind']=='media' and viewport.intersects(node.sceneBoundingRect())}
         for key,node in self.nodes.items():
             if key not in visible and node.image is not None: node.image=None; node.update()
         for key in visible:
             node=self.nodes[key]
+            if node.image is not None: continue
             if key in self.cache:
                 node.image=self.cache[key]; node.update(); self.cache.move_to_end(key); continue
             if key in self.pending or len(self.pending)>=2: continue
