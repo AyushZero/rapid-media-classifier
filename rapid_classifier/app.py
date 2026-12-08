@@ -12,6 +12,7 @@ from .media import read_photo,video_frame
 from .workers import Task,PreviewLoader,qimage
 from .widgets import Canvas,Filmstrip
 from .ui_common import STYLE,button
+from .graph import TagGraph
 
 class ClassifierWindow(QMainWindow):
     def __init__(self,path=None):
@@ -67,6 +68,9 @@ class ClassifierWindow(QMainWindow):
         self.strip.currentRowChanged.connect(self.row_selected); root.addWidget(self.strip)
         self.footer=QLabel('Tags save automatically. Originals are never renamed or moved.'); root.addWidget(self.footer)
         self.root_layout=root
+        self.graph=TagGraph(self.catalog); self.body.addWidget(self.graph)
+        self.graph.media_selected.connect(self.graph_media); self.graph.tag_selected.connect(self.graph_tag)
+        self.topbar.addWidget(button('Tag graph',self.show_graph)); self.topbar.addWidget(button('Review',lambda:self.body.setCurrentIndex(0)))
         filters=QHBoxLayout()
         self.search=QLineEdit(); self.search.setPlaceholderText('Search filenames')
         self.search_timer=QTimer(self); self.search_timer.setSingleShot(True); self.search_timer.setInterval(250); self.search_timer.timeout.connect(self.filter_changed)
@@ -157,6 +161,15 @@ class ClassifierWindow(QMainWindow):
         if dialog.exec():
             try: self.catalog.edit_tag(choice.currentData(),name.text(),parent.currentData()); self.refresh_tags(); self.refresh_media()
             except Exception as exc: self.error(exc)
+    def show_graph(self):
+        self.commit_tags(); self.player.pause(); self.graph.catalog=self.catalog; self.body.setCurrentWidget(self.graph); self.graph.reload()
+    def graph_tag(self,identity):
+        self.syncing=True
+        for n in range(self.filter_tags.count()):
+            entry=self.filter_tags.item(n); entry.setCheckState(Qt.CheckState.Checked if entry.data(Qt.ItemDataRole.UserRole)==identity else Qt.CheckState.Unchecked)
+        self.syncing=False; self.refresh_media()
+    def graph_media(self,identity):
+        self.clear_filters(); self.refresh_media(identity); self.body.setCurrentIndex(0)
     def refresh_media(self,preferred=None):
         self.rows=self.query_rows()
         self.strip.blockSignals(True); self.strip.clear()
@@ -252,6 +265,8 @@ class ClassifierWindow(QMainWindow):
     def switch_catalog(self,path):
         self.commit_tags(); self.player.stop(); self.epoch+=1; self.catalog=Catalog(path); self.item=None
         self.icons.clear(); self.thumb_pending.clear(); self.loader.cache.clear(); self.loader.bytes=0; self.refresh_tags(); self.refresh_media()
+        self.graph.generation+=1; self.graph.catalog=self.catalog; self.graph.cache.clear()
+        if self.body.currentWidget() is self.graph: self.graph.reload()
     def open_catalog(self):
         path,_=QFileDialog.getOpenFileName(self,'Open catalog','','SQLite catalog (*.sqlite *.db)')
         if path:
@@ -271,6 +286,7 @@ class ClassifierWindow(QMainWindow):
         if event.key() in actions: actions[event.key()](); return True
         return super().eventFilter(watched,event)
     def closeEvent(self,event):
+        self.graph.stop()
         self.commit_tags(); self.thumb_timer.stop(); self.player.stop(); self.player.setSource(QUrl()); self.loader.stop(); self.pool.clear(); self.pool.waitForDone()
         QApplication.instance().removeEventFilter(self); event.accept()
 
