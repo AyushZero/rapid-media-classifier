@@ -48,6 +48,10 @@ class ClassifierWindow(QMainWindow):
         self.tag_list=QListWidget(); self.tag_list.setMinimumHeight(160); self.tag_list.itemChanged.connect(self.tag_checked); side.addWidget(self.tag_list,1)
         self.reviewed=QCheckBox('Reviewed'); self.reviewed.toggled.connect(self.review_checked); side.addWidget(self.reviewed)
         self.side_layout=side
+        side.addWidget(button('Edit tag hierarchy…',self.edit_hierarchy))
+        side.addWidget(QLabel('FILTER BY ONE OR MORE TAGS'))
+        self.filter_tags=QListWidget(); self.filter_tags.setMinimumHeight(130); self.filter_tags.itemChanged.connect(self.filter_changed)
+        side.addWidget(self.filter_tags)
         scroll=QScrollArea(); scroll.setWidgetResizable(True); scroll.setWidget(sidebar); scroll.setFixedWidth(320)
         middle.addWidget(scroll); self.body.addWidget(review)
         self.video_panel=QWidget(); vr=QHBoxLayout(self.video_panel)
@@ -63,6 +67,19 @@ class ClassifierWindow(QMainWindow):
         self.strip.currentRowChanged.connect(self.row_selected); root.addWidget(self.strip)
         self.footer=QLabel('Tags save automatically. Originals are never renamed or moved.'); root.addWidget(self.footer)
         self.root_layout=root
+        filters=QHBoxLayout()
+        self.search=QLineEdit(); self.search.setPlaceholderText('Search filenames')
+        self.search_timer=QTimer(self); self.search_timer.setSingleShot(True); self.search_timer.setInterval(250); self.search_timer.timeout.connect(self.filter_changed)
+        self.search.textChanged.connect(lambda:self.search_timer.start())
+        filters.addWidget(self.search,1)
+        self.filter_mode=QComboBox(); self.filter_mode.addItems(['Any','All']); filters.addWidget(QLabel('Match')); filters.addWidget(self.filter_mode)
+        self.filter_kind=QComboBox(); self.filter_kind.addItems(['All media','Photos','Videos']); filters.addWidget(self.filter_kind)
+        self.filter_review=QComboBox(); self.filter_review.addItems(['All','Reviewed','Unreviewed']); filters.addWidget(self.filter_review)
+        self.untagged=QCheckBox('Untagged'); filters.addWidget(self.untagged)
+        filters.addWidget(button('Clear filters',self.clear_filters))
+        for combo in (self.filter_mode,self.filter_kind,self.filter_review): combo.currentIndexChanged.connect(self.filter_changed)
+        self.untagged.toggled.connect(self.filter_changed)
+        root.insertLayout(1,filters)
 
     def error(self,text): QMessageBox.warning(self,'Media Classifier',str(text))
     def background(self,fn,done,error=None):
@@ -74,12 +91,19 @@ class ClassifierWindow(QMainWindow):
         paths=self.catalog.tag_paths(); selected=set(self.catalog.assigned(self.item.id)) if self.item else set()
         parent=self.parent_tag.currentData(); self.parent_tag.clear(); self.parent_tag.addItem('(No parent)',None)
         self.tag_list.clear()
+        filtered={self.filter_tags.item(n).data(Qt.ItemDataRole.UserRole) for n in range(self.filter_tags.count()) if self.filter_tags.item(n).checkState()==Qt.CheckState.Checked}
+        self.filter_tags.blockSignals(True); self.filter_tags.clear()
         for identity,path in sorted(paths.items(),key=lambda v:v[1].casefold()):
             self.parent_tag.addItem(path,identity)
             entry=QListWidgetItem(path); entry.setData(Qt.ItemDataRole.UserRole,identity)
             entry.setFlags(entry.flags()|Qt.ItemFlag.ItemIsUserCheckable)
             entry.setCheckState(Qt.CheckState.Checked if identity in selected else Qt.CheckState.Unchecked)
             self.tag_list.addItem(entry)
+            filtered_entry=QListWidgetItem(path); filtered_entry.setData(Qt.ItemDataRole.UserRole,identity)
+            filtered_entry.setFlags(filtered_entry.flags()|Qt.ItemFlag.ItemIsUserCheckable)
+            filtered_entry.setCheckState(Qt.CheckState.Checked if identity in filtered else Qt.CheckState.Unchecked)
+            self.filter_tags.addItem(filtered_entry)
+        self.filter_tags.blockSignals(False)
         self.parent_tag.setCurrentIndex(max(0,self.parent_tag.findData(parent)))
         completer=QCompleter(list(paths.values()),self.input); completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self.input.setCompleter(completer)
@@ -107,7 +131,32 @@ class ClassifierWindow(QMainWindow):
     def review_checked(self,value):
         if not self.syncing and self.item: self.commit_tags(value)
 
-    def query_rows(self): return self.catalog.all_media()
+    def query_rows(self):
+        selected=[self.filter_tags.item(n).data(Qt.ItemDataRole.UserRole) for n in range(self.filter_tags.count()) if self.filter_tags.item(n).checkState()==Qt.CheckState.Checked]
+        return self.catalog.query(selected,self.filter_mode.currentText(),['All','photo','video'][self.filter_kind.currentIndex()],
+                                  self.filter_review.currentText(),self.untagged.isChecked(),self.search.text())
+    def filter_changed(self,*args):
+        if self.syncing: return
+        self.commit_tags(); self.refresh_media()
+    def clear_filters(self):
+        self.syncing=True
+        for n in range(self.filter_tags.count()): self.filter_tags.item(n).setCheckState(Qt.CheckState.Unchecked)
+        self.filter_mode.setCurrentIndex(0); self.filter_kind.setCurrentIndex(0); self.filter_review.setCurrentIndex(0); self.untagged.setChecked(False); self.search.clear()
+        self.syncing=False; self.refresh_media()
+    def edit_hierarchy(self):
+        tags=self.catalog.tags(); paths=self.catalog.tag_paths()
+        if not tags: self.statusBar().showMessage('Create a tag first.',10000); return
+        dialog=QDialog(self); dialog.setWindowTitle('Edit tag name and parent'); form=QFormLayout(dialog)
+        choice=QComboBox(); parent=QComboBox(); parent.addItem('(No parent)',None); name=QLineEdit()
+        for tag in tags: choice.addItem(paths[tag['id']],tag['id']); parent.addItem(paths[tag['id']],tag['id'])
+        def selected():
+            tag=next(t for t in tags if t['id']==choice.currentData()); name.setText(tag['name']); parent.setCurrentIndex(max(0,parent.findData(tag['parent_id'])))
+        choice.currentIndexChanged.connect(selected); selected()
+        form.addRow('Tag',choice); form.addRow('Name',name); form.addRow('Parent',parent)
+        actions=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel); actions.accepted.connect(dialog.accept); actions.rejected.connect(dialog.reject); form.addRow(actions)
+        if dialog.exec():
+            try: self.catalog.edit_tag(choice.currentData(),name.text(),parent.currentData()); self.refresh_tags(); self.refresh_media()
+            except Exception as exc: self.error(exc)
     def refresh_media(self,preferred=None):
         self.rows=self.query_rows()
         self.strip.blockSignals(True); self.strip.clear()

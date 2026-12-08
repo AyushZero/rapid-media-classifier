@@ -25,3 +25,21 @@ def test_transaction_rolls_back_invalid_assignment(tmp_path):
     db.assign(identity,[tag])
     with pytest.raises(Exception): db.assign(identity,['missing'])
     assert db.assigned(identity)==[tag]
+
+def test_hierarchy_queries_and_cycle_protection(tmp_path):
+    db=Catalog(tmp_path/'db.sqlite')
+    paths=[]
+    for n in range(4):
+        p=tmp_path/f'{n}.jpg'; p.touch(); paths.append(p)
+    db.import_paths(paths); rows=db.all_media()
+    friends=db.create_tag('Friends'); aditi=db.create_tag('Aditi',friends); sidd=db.create_tag('Sidd',friends); college=db.create_tag('College')
+    db.assign(rows[0]['id'],[aditi,college],True); db.assign(rows[1]['id'],[sidd]); db.assign(rows[2]['id'],[college])
+    assert len(db.query([friends]))==2
+    assert len(db.query([aditi]))==1
+    assert len(db.query([friends,college],mode='Any'))==3
+    assert len(db.query([friends,college],mode='All'))==1
+    assert len(db.query(untagged=True))==1
+    assert len(db.query(review='Reviewed'))==1
+    with pytest.raises(ValueError): db.edit_tag(friends,'Friends',aditi)
+    db.edit_tag(aditi,'Aditi S',None)
+    assert len(db.query([friends]))==1 and db.assigned(rows[0]['id'])

@@ -101,6 +101,40 @@ class Catalog:
             result[identity]=' / '.join(reversed(chain))
         return result
 
+    def descendants(self,tag_id):
+        with self.connect() as db:
+            return {row[0] for row in db.execute('''WITH RECURSIVE tree(id) AS (
+                SELECT id FROM tags WHERE id=? UNION SELECT tags.id FROM tags JOIN tree ON tags.parent_id=tree.id)
+                SELECT id FROM tree''',(tag_id,))}
+
+    def edit_tag(self,identity,name,parent_id=None):
+        name=name.strip()
+        if not name or '/' in name: raise ValueError('Use a non-empty tag name without /')
+        if parent_id in self.descendants(identity): raise ValueError('A tag cannot be its own ancestor')
+        with self.connect() as db:
+            duplicate=db.execute('SELECT id FROM tags WHERE normalized=? AND parent_id IS ? AND id<>?',(name.casefold(),parent_id,identity)).fetchone()
+            if duplicate: raise ValueError('That tag already exists under this parent')
+            db.execute('UPDATE tags SET name=?,normalized=?,parent_id=? WHERE id=?',(name,name.casefold(),parent_id,identity))
+
+    def query(self,tags=(),mode='Any',kind='All',review='All',untagged=False,search=''):
+        clauses=[]; args=[]
+        if tags:
+            groups=[]
+            for tag in tags:
+                ids=sorted(self.descendants(tag))
+                if not ids: groups.append('0'); continue
+                groups.append('EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id=m.id AND mt.tag_id IN ('+','.join('?' for _ in ids)+'))')
+                args.extend(ids)
+            clauses.append('('+(' AND ' if mode=='All' else ' OR ').join(groups)+')')
+        if kind in ('photo','video'): clauses.append('m.kind=?'); args.append(kind)
+        if review in ('Reviewed','Unreviewed'): clauses.append('m.reviewed=?'); args.append(int(review=='Reviewed'))
+        if untagged: clauses.append('NOT EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id=m.id)')
+        if search:
+            clauses.append('m.path LIKE ? ESCAPE "\\"'); args.append('%'+search.replace('\\','\\\\').replace('%','\\%').replace('_','\\_')+'%')
+        with self.connect() as db:
+            sql='SELECT m.* FROM media m'+(' WHERE '+' AND '.join(clauses) if clauses else '')+' ORDER BY m.rowid'
+            return [dict(row) for row in db.execute(sql,args)]
+
     def preference(self,key,default=None):
         with self.connect() as db:
             row=db.execute('SELECT value FROM preferences WHERE key=?',(key,)).fetchone()
