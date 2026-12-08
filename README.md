@@ -1,5 +1,9 @@
 # Rapid Media Classifier
 
+## Start a separate catalog
+
+Use **New catalog** (or **Ctrl+N**) and choose a new SQLite filename to start with an empty library and cleared filters. Pending tags are committed to the old catalog first; that catalog and its originals stay intact. **Add folder** and **Add files** append only to the currently open catalog. Use Open catalog to return to an earlier one.
+
 A standalone offline Windows catalog for reviewing photos/videos, assigning multiple hierarchical tags, filtering collections, and browsing their connections. **Sources keep their original names and locations.** There is no automatic rename or move-to-tag-folder feature.
 
 ## Review and tag

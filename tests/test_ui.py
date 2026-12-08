@@ -5,6 +5,19 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from rapid_classifier.app import ClassifierWindow,STYLE
 
+def test_new_catalog_keeps_old_catalog_and_resets_filters(tmp_path,monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+    from rapid_classifier.catalog import Catalog
+    app=QApplication.instance(); path=tmp_path/'old.jpg'; Image.new('RGB',(100,100),'red').save(path)
+    old=tmp_path/'old.sqlite'; new=tmp_path/'new.sqlite'; w=ClassifierWindow(old); w.catalog.import_paths([path]); w.refresh_media(); w.show()
+    try:
+        identity=w.item.id; w.input.setText('Friends'); w.search.setText('old'); w.filter_kind.setCurrentIndex(1)
+        monkeypatch.setattr(QFileDialog,'getSaveFileName',lambda *args,**kwargs:(str(new),''))
+        w.new_catalog(); assert not w.catalog.all_media() and w.search.text()=='' and w.filter_kind.currentIndex()==0
+        assert Catalog(old).assigned(identity) and w.item is None and w.strip.count()==0
+        w.catalog.import_paths([path]); w.refresh_media(); assert len(w.rows)==1 and len(Catalog(old).all_media())==1
+    finally: w.close()
+
 def wait(app,condition):
     end=time.monotonic()+8
     while time.monotonic()<end:

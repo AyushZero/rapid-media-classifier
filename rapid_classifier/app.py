@@ -2,7 +2,7 @@ import sys
 import threading
 from pathlib import Path
 from PySide6.QtCore import Qt,QUrl,QTimer,QThreadPool,QEvent,QSize
-from PySide6.QtGui import QPixmap,QIcon
+from PySide6.QtGui import QPixmap,QIcon,QShortcut,QKeySequence
 from PySide6.QtMultimedia import QMediaPlayer,QAudioOutput,QVideoSink
 from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QLabel,
     QFileDialog,QMessageBox,QLineEdit,QComboBox,QCheckBox,QListWidget,QListWidgetItem,QScrollArea,
@@ -36,7 +36,8 @@ class ClassifierWindow(QMainWindow):
     def build_ui(self):
         center=QWidget(); self.setCentralWidget(center); root=QVBoxLayout(center)
         top=QHBoxLayout(); title=QLabel('MEDIA CLASSIFIER'); title.setObjectName('title'); top.addWidget(title)
-        for text,fn in [('Import folder',self.import_folder),('Add files',self.add_files),('Open catalog',self.open_catalog),('New catalog',self.new_catalog)]: top.addWidget(button(text,fn))
+        self.new_catalog_shortcut=QShortcut(QKeySequence('Ctrl+N'),self); self.new_catalog_shortcut.activated.connect(self.new_catalog)
+        for text,fn in [('New catalog',self.new_catalog),('Add folder',self.import_folder),('Add files',self.add_files),('Open catalog',self.open_catalog)]: top.addWidget(button(text,fn))
         top.addStretch(); root.addLayout(top)
         self.topbar=top
         top.addWidget(button('Export current selection',self.export_selection))
@@ -272,10 +273,12 @@ class ClassifierWindow(QMainWindow):
             catalog=self.catalog; epoch=self.epoch
             self.background(lambda:catalog.import_paths(i.path for i in discover(folder)),lambda count:self.refresh_media() if epoch==self.epoch else None)
     def switch_catalog(self,path):
-        self.commit_tags(); self.player.stop(); self.epoch+=1; self.catalog=Catalog(path); self.item=None
-        self.icons.clear(); self.thumb_pending.clear(); self.loader.cache.clear(); self.loader.bytes=0; self.refresh_tags(); self.refresh_media()
+        if not self.commit_tags(): return
+        self.player.stop(); self.player.setSource(QUrl()); self.epoch+=1; self.catalog=Catalog(path); self.item=None
+        self.icons.clear(); self.thumb_pending.clear(); self.loader.cache.clear(); self.loader.bytes=0; self.refresh_tags(); self.clear_filters()
+        self.body.setCurrentIndex(0); self.setWindowTitle('Rapid Media Classifier • '+Path(path).name)
         self.graph.generation+=1; self.graph.catalog=self.catalog; self.graph.cache.clear()
-        if self.body.currentWidget() is self.graph: self.graph.reload()
+        self.graph.focus=None; self.graph.search.clear(); self.graph.nodes={}; self.graph.scene.clear()
     def open_catalog(self):
         path,_=QFileDialog.getOpenFileName(self,'Open catalog','','SQLite catalog (*.sqlite *.db)')
         if path:
@@ -284,6 +287,7 @@ class ClassifierWindow(QMainWindow):
     def new_catalog(self):
         path,_=QFileDialog.getSaveFileName(self,'New catalog','media.sqlite','SQLite catalog (*.sqlite)')
         if path:
+            if not Path(path).suffix: path+='.sqlite'
             if Path(path).exists(): self.error('Choose a new catalog filename.'); return
             self.switch_catalog(path)
 
