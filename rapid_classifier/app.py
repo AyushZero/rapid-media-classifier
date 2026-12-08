@@ -1,0 +1,230 @@
+import sys
+from pathlib import Path
+from PySide6.QtCore import Qt,QUrl,QTimer,QThreadPool,QEvent,QSize
+from PySide6.QtGui import QPixmap,QIcon
+from PySide6.QtMultimedia import QMediaPlayer,QAudioOutput,QVideoSink
+from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QLabel,
+    QFileDialog,QMessageBox,QLineEdit,QComboBox,QCheckBox,QListWidget,QListWidgetItem,QScrollArea,
+    QCompleter,QSizePolicy,QAbstractSpinBox,QSlider,QDialog,QFormLayout,QDialogButtonBox,QStackedWidget)
+from .catalog import Catalog
+from .model import PHOTOS,VIDEOS,discover
+from .media import read_photo,video_frame
+from .workers import Task,PreviewLoader,qimage
+from .widgets import Canvas,Filmstrip
+from .ui_common import STYLE,button
+
+class ClassifierWindow(QMainWindow):
+    def __init__(self,path=None):
+        super().__init__()
+        self.setWindowTitle('Rapid Media Classifier'); self.resize(1380,820)
+        self.catalog=Catalog(path or Path(__file__).resolve().parent.parent/'.state/catalog.sqlite')
+        self.item=None; self.rows=[]; self.syncing=False; self.jobs=set(); self.icons={}; self.thumb_pending=set(); self.epoch=0
+        self.pool=QThreadPool(self); self.pool.setMaxThreadCount(2)
+        self.loader=PreviewLoader(self); self.loader.ready.connect(self.preview_ready)
+        self.player=QMediaPlayer(self); self.audio=QAudioOutput(self); self.player.setAudioOutput(self.audio)
+        self.sink=QVideoSink(self); self.player.setVideoSink(self.sink); self.sink.videoFrameChanged.connect(self.video_ready)
+        self.player.positionChanged.connect(self.position_changed)
+        self.player.errorOccurred.connect(lambda _,text:self.statusBar().showMessage(text,15000))
+        self.build_ui(); self.refresh_tags(); self.refresh_media()
+        self.thumb_timer=QTimer(self); self.thumb_timer.setInterval(150); self.thumb_timer.timeout.connect(self.thumbnails); self.thumb_timer.start()
+        QApplication.instance().installEventFilter(self)
+
+    def build_ui(self):
+        center=QWidget(); self.setCentralWidget(center); root=QVBoxLayout(center)
+        top=QHBoxLayout(); title=QLabel('MEDIA CLASSIFIER'); title.setObjectName('title'); top.addWidget(title)
+        for text,fn in [('Import folder',self.import_folder),('Add files',self.add_files),('Open catalog',self.open_catalog),('New catalog',self.new_catalog)]: top.addWidget(button(text,fn))
+        top.addStretch(); root.addLayout(top)
+        self.topbar=top
+        self.body=QStackedWidget(); root.addWidget(self.body,1)
+        review=QWidget(); middle=QHBoxLayout(review)
+        self.canvas=Canvas(); self.canvas.message='Import media to start tagging'
+        middle.addWidget(self.canvas,1)
+        sidebar=QWidget(); side=QVBoxLayout(sidebar)
+        side.addWidget(QLabel('TAGS FOR CURRENT MEDIA'))
+        self.input=QLineEdit(); self.input.setPlaceholderText('Type one or more tags, separated by commas')
+        self.input.returnPressed.connect(self.review_next); side.addWidget(self.input)
+        self.parent_tag=QComboBox(); side.addWidget(QLabel('Optional parent for new tags')); side.addWidget(self.parent_tag)
+        side.addWidget(button('Add typed tags',self.commit_tags))
+        self.tag_list=QListWidget(); self.tag_list.setMinimumHeight(160); self.tag_list.itemChanged.connect(self.tag_checked); side.addWidget(self.tag_list,1)
+        self.reviewed=QCheckBox('Reviewed'); self.reviewed.toggled.connect(self.review_checked); side.addWidget(self.reviewed)
+        self.side_layout=side
+        scroll=QScrollArea(); scroll.setWidgetResizable(True); scroll.setWidget(sidebar); scroll.setFixedWidth(320)
+        middle.addWidget(scroll); self.body.addWidget(review)
+        self.video_panel=QWidget(); vr=QHBoxLayout(self.video_panel)
+        vr.addWidget(button('Play / pause · Space',self.play_pause))
+        self.seekbar=QSlider(Qt.Orientation.Horizontal); self.seekbar.setRange(0,1000); self.seekbar.sliderMoved.connect(self.seek)
+        vr.addWidget(self.seekbar,1); self.timestamp=QLabel(); vr.addWidget(self.timestamp)
+        root.addWidget(self.video_panel); self.video_panel.hide()
+        nav=QHBoxLayout()
+        nav.addWidget(button('← Previous',lambda:self.navigate(-1))); nav.addWidget(button('Review & next ↵',self.review_next,True)); nav.addWidget(button('Next →',lambda:self.navigate(1)))
+        self.filename=QLabel(); self.filename.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred); nav.addWidget(self.filename,1)
+        self.counter=QLabel(); nav.addWidget(self.counter); root.addLayout(nav)
+        self.strip=Filmstrip(); self.strip.setDragEnabled(False); self.strip.setAcceptDrops(False); self.strip.setIconSize(QSize(96,68))
+        self.strip.currentRowChanged.connect(self.row_selected); root.addWidget(self.strip)
+        self.footer=QLabel('Tags save automatically. Originals are never renamed or moved.'); root.addWidget(self.footer)
+        self.root_layout=root
+
+    def error(self,text): QMessageBox.warning(self,'Media Classifier',str(text))
+    def background(self,fn,done,error=None):
+        task=Task(fn); self.jobs.add(task); task.signals.result.connect(done); task.signals.error.connect(error or self.error)
+        task.signals.done.connect(lambda:self.jobs.discard(task)); self.pool.start(task)
+
+    def refresh_tags(self):
+        self.syncing=True
+        paths=self.catalog.tag_paths(); selected=set(self.catalog.assigned(self.item.id)) if self.item else set()
+        parent=self.parent_tag.currentData(); self.parent_tag.clear(); self.parent_tag.addItem('(No parent)',None)
+        self.tag_list.clear()
+        for identity,path in sorted(paths.items(),key=lambda v:v[1].casefold()):
+            self.parent_tag.addItem(path,identity)
+            entry=QListWidgetItem(path); entry.setData(Qt.ItemDataRole.UserRole,identity)
+            entry.setFlags(entry.flags()|Qt.ItemFlag.ItemIsUserCheckable)
+            entry.setCheckState(Qt.CheckState.Checked if identity in selected else Qt.CheckState.Unchecked)
+            self.tag_list.addItem(entry)
+        self.parent_tag.setCurrentIndex(max(0,self.parent_tag.findData(parent)))
+        completer=QCompleter(list(paths.values()),self.input); completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.input.setCompleter(completer)
+        self.syncing=False
+
+    def selected_tags(self):
+        return [self.tag_list.item(n).data(Qt.ItemDataRole.UserRole) for n in range(self.tag_list.count()) if self.tag_list.item(n).checkState()==Qt.CheckState.Checked]
+
+    def commit_tags(self,reviewed=None):
+        if not self.item: return
+        chosen=set(self.selected_tags()); text=self.input.text().strip()
+        try:
+            paths={v.casefold():k for k,v in self.catalog.tag_paths().items()}
+            for name in [part.strip() for part in text.split(',') if part.strip()]:
+                identity=paths.get(name.casefold())
+                if identity is None: identity=self.catalog.create_tag(name,self.parent_tag.currentData())
+                chosen.add(identity)
+            self.catalog.assign(self.item.id,chosen,reviewed)
+            if reviewed is not None: self.item.reviewed=reviewed
+            self.input.clear(); self.refresh_tags(); self.update_labels()
+        except Exception as exc: self.error(exc)
+
+    def tag_checked(self,entry):
+        if not self.syncing and self.item: self.catalog.assign(self.item.id,self.selected_tags())
+    def review_checked(self,value):
+        if not self.syncing and self.item: self.commit_tags(value)
+
+    def query_rows(self): return self.catalog.all_media()
+    def refresh_media(self,preferred=None):
+        self.rows=self.query_rows()
+        self.strip.blockSignals(True); self.strip.clear()
+        for n,row in enumerate(self.rows):
+            entry=QListWidgetItem(f'{n+1:03d}  {Path(row["path"]).name[:15]}')
+            entry.setData(Qt.ItemDataRole.UserRole,row['id']); entry.setToolTip(row['path']); entry.setSizeHint(QSize(115,98))
+            if row['id'] in self.icons: entry.setIcon(self.icons[row['id']])
+            self.strip.addItem(entry)
+        self.strip.blockSignals(False)
+        preferred=preferred or (self.item.id if self.item else self.catalog.preference('current'))
+        index=next((n for n,row in enumerate(self.rows) if row['id']==preferred),0)
+        if self.rows: self.select(index)
+        else:
+            self.player.stop(); self.player.setSource(QUrl()); self.item=None; self.canvas.item=None; self.canvas.image=None
+            self.canvas.message='No media matches this view'; self.canvas.update(); self.video_panel.hide(); self.refresh_tags(); self.update_labels()
+
+    def select(self,index):
+        if not 0<=index<len(self.rows): return
+        self.player.stop(); self.player.setSource(QUrl())
+        self.item=self.catalog.item(self.rows[index]['id']); self.canvas.item=self.item; self.canvas.image=None; self.canvas.message='Loading…'; self.canvas.update()
+        self.catalog.set_preference('current',self.item.id)
+        self.strip.blockSignals(True); self.strip.setCurrentRow(index); self.strip.scrollToItem(self.strip.item(index)); self.strip.blockSignals(False)
+        self.syncing=True; self.reviewed.setChecked(self.item.reviewed); self.syncing=False
+        self.refresh_tags(); self.update_labels(); self.video_panel.setVisible(self.item.kind=='video')
+        neighbors=[self.item]+[self.catalog.item(self.rows[n]['id']) for n in (index+1,index-1) if 0<=n<len(self.rows)]
+        self.loader.navigate(neighbors)
+        if self.item.kind=='video' and Path(self.item.path).exists(): self.player.setSource(QUrl.fromLocalFile(self.item.path))
+
+    def row_selected(self,index):
+        if not self.syncing and index>=0:
+            self.commit_tags(); self.select(index)
+    def navigate(self,delta):
+        if not self.rows: return
+        self.commit_tags(); self.select(max(0,min(len(self.rows)-1,self.strip.currentRow()+delta)))
+    def review_next(self):
+        if not self.item: return
+        index=self.strip.currentRow(); self.commit_tags(True)
+        next_id=self.rows[index+1]['id'] if index+1<len(self.rows) else self.item.id
+        self.refresh_media(next_id)
+    def update_labels(self):
+        self.filename.setText(Path(self.item.path).name if self.item else 'No media')
+        self.counter.setText(f'{self.strip.currentRow()+1 if self.item else 0} / {len(self.rows)}')
+        self.footer.setText(f'{len(self.rows)} visible • {len(self.catalog.tags())} tags • {Path(self.catalog.path).name} • saved automatically')
+
+    def preview_ready(self,key,image,info,error):
+        if info: self.catalog.metadata(key,*info,error)
+        if self.item and self.item.id==key:
+            if info: self.item.width,self.item.height,self.item.duration=info
+            if self.canvas.image is None or self.item.kind=='photo': self.canvas.image=image
+            self.canvas.message=error or ''; self.canvas.update()
+    def video_ready(self,frame):
+        if self.item and self.item.kind=='video' and frame.isValid(): self.canvas.image=frame.toImage(); self.canvas.update()
+    def play_pause(self):
+        if self.item and self.item.kind=='video':
+            self.player.pause() if self.player.playbackState()==QMediaPlayer.PlaybackState.PlayingState else self.player.play()
+    def position_changed(self,position):
+        self.timestamp.setText(f'{position/1000:.2f} / {self.player.duration()/1000:.2f}s')
+        if not self.seekbar.isSliderDown(): self.seekbar.setValue(round(position/max(1,self.player.duration())*1000))
+    def seek(self,value): self.player.setPosition(round(value/1000*self.player.duration()))
+
+    def thumbnails(self):
+        if len(self.thumb_pending)>=2: return
+        rect=self.strip.viewport().rect().adjusted(-150,0,150,0)
+        for n,row in enumerate(self.rows):
+            key=row['id']
+            if key in self.icons or key in self.thumb_pending or not self.strip.visualItemRect(self.strip.item(n)).intersects(rect): continue
+            self.thumb_pending.add(key); epoch=self.epoch
+            def load(row=row):
+                return qimage(read_photo(row['path'],160)[0] if row['kind']=='photo' else video_frame(row['path'],0,160))
+            self.background(load,lambda image,k=key,e=epoch:self.thumbnail_ready(k,e,image),lambda error,k=key,e=epoch:self.thumbnail_ready(k,e,None))
+            if len(self.thumb_pending)>=2: break
+    def thumbnail_ready(self,key,epoch,image):
+        if epoch!=self.epoch: return
+        self.thumb_pending.discard(key); icon=QIcon(QPixmap.fromImage(image)) if image is not None else QIcon(); self.icons[key]=icon
+        for n in range(self.strip.count()):
+            if self.strip.item(n).data(Qt.ItemDataRole.UserRole)==key: self.strip.item(n).setIcon(icon)
+
+    def add_paths(self,paths):
+        catalog=self.catalog; epoch=self.epoch
+        def done(count):
+            if epoch!=self.epoch: return
+            self.refresh_media(); self.statusBar().showMessage(f'Added {count} files',10000)
+        self.background(lambda:catalog.import_paths(paths),done)
+    def add_files(self):
+        patterns=' '.join('*'+ext for ext in sorted(PHOTOS|VIDEOS))
+        paths,_=QFileDialog.getOpenFileNames(self,'Add photos and videos','',f'Media ({patterns});;All files (*)')
+        if paths: self.add_paths(paths)
+    def import_folder(self):
+        folder=QFileDialog.getExistingDirectory(self,'Import media folder')
+        if folder:
+            catalog=self.catalog; epoch=self.epoch
+            self.background(lambda:catalog.import_paths(i.path for i in discover(folder)),lambda count:self.refresh_media() if epoch==self.epoch else None)
+    def switch_catalog(self,path):
+        self.commit_tags(); self.player.stop(); self.epoch+=1; self.catalog=Catalog(path); self.item=None
+        self.icons.clear(); self.thumb_pending.clear(); self.loader.cache.clear(); self.loader.bytes=0; self.refresh_tags(); self.refresh_media()
+    def open_catalog(self):
+        path,_=QFileDialog.getOpenFileName(self,'Open catalog','','SQLite catalog (*.sqlite *.db)')
+        if path:
+            try: self.switch_catalog(path)
+            except Exception as exc: self.error(exc)
+    def new_catalog(self):
+        path,_=QFileDialog.getSaveFileName(self,'New catalog','media.sqlite','SQLite catalog (*.sqlite)')
+        if path:
+            if Path(path).exists(): self.error('Choose a new catalog filename.'); return
+            self.switch_catalog(path)
+
+    def eventFilter(self,watched,event):
+        if event.type()!=QEvent.Type.KeyPress or QApplication.activeModalWidget() or not self.isActiveWindow(): return super().eventFilter(watched,event)
+        if isinstance(QApplication.focusWidget(),(QLineEdit,QComboBox,QAbstractSpinBox,QSlider)): return super().eventFilter(watched,event)
+        actions={Qt.Key.Key_Right:lambda:self.navigate(1),Qt.Key.Key_Left:lambda:self.navigate(-1),Qt.Key.Key_Return:self.review_next,
+                 Qt.Key.Key_Enter:self.review_next,Qt.Key.Key_Space:self.play_pause}
+        if event.key() in actions: actions[event.key()](); return True
+        return super().eventFilter(watched,event)
+    def closeEvent(self,event):
+        self.commit_tags(); self.thumb_timer.stop(); self.player.stop(); self.player.setSource(QUrl()); self.loader.stop(); self.pool.clear(); self.pool.waitForDone()
+        QApplication.instance().removeEventFilter(self); event.accept()
+
+def main():
+    app=QApplication(sys.argv); app.setApplicationName('RapidMediaClassifier'); app.setStyle('Fusion'); app.setStyleSheet(STYLE)
+    window=ClassifierWindow(sys.argv[1] if len(sys.argv)>1 else None); window.show(); sys.exit(app.exec())
