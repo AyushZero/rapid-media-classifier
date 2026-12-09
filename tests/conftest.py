@@ -2,7 +2,7 @@ import pytest
 import os
 import subprocess
 import sys
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication,QMainWindow
 from PySide6.QtCore import QCoreApplication,QEvent
 
 @pytest.hookimpl(tryfirst=True)
@@ -31,6 +31,8 @@ def release_closed_test_windows(qt_application_lifetime):
     # Tests retain Python references through signal closures. Dispose Qt's
     # native player/audio resources before the next window/backend is created.
     for widget in QApplication.topLevelWidgets():
-        if not widget.isVisible(): widget.deleteLater()
+        # Completion popups are owned by QCompleter, despite being top-level windows.
+        # Delete app windows only; independently deleting their popup risks double destruction.
+        if isinstance(widget,QMainWindow) and not widget.isVisible(): widget.deleteLater()
     QCoreApplication.sendPostedEvents(None,QEvent.Type.DeferredDelete)
     app.processEvents()

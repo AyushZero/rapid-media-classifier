@@ -35,10 +35,35 @@ def test_keyboard_tags_commit_before_next(tmp_path):
     try:
         first=w.item.id
         w.input.setText('Friends, College'); QTest.keyClick(w.input,Qt.Key.Key_Return)
+        wait(app,lambda:w.item.id!=first)
         assert len(w.catalog.assigned(first))==2
         assert w.catalog.item(first).reviewed and w.item.id!=first
         wait(app,lambda:w.canvas.image is not None)
         assert paths[0].exists()
+    finally: w.close()
+
+
+def test_typing_existing_tag_with_autocomplete_then_enter(tmp_path):
+    app=QApplication.instance(); paths=[]
+    for n in range(4):
+        path=tmp_path/f'{n}.png'; Image.new('RGB',(60,90),'orange').save(path); paths.append(path)
+    w=ClassifierWindow(tmp_path/'catalog.sqlite'); w.catalog.import_paths(paths); w.refresh_media(); w.show(); w.activateWindow()
+    try:
+        first=w.item.id; w.input.setFocus(); QTest.keyClicks(w.input,'food, friends'); QTest.keyClick(w.input,Qt.Key.Key_Return)
+        wait(app,lambda:w.item.id!=first)
+        tags={t['name']:t['id'] for t in w.catalog.tags()}; second=w.item.id
+        QTest.keyClicks(w.input,'food'); app.processEvents()
+        assert w.input.completer().popup().isVisible()
+        QTest.keyClick(w.input,Qt.Key.Key_Return)
+        wait(app,lambda:w.item.id!=second)
+        assert w.strip.currentRow()==2  # A completion must advance exactly once.
+        assert set(w.catalog.assigned(second))=={tags['food']}
+        assert w.catalog.item(second).reviewed and len(w.catalog.tags())==2
+        third=w.item.id; QTest.keyClicks(w.input,'friends'); app.processEvents()
+        popup=w.input.completer().popup(); assert popup.isVisible()
+        QTest.keyClick(popup,Qt.Key.Key_Down); QTest.keyClick(popup,Qt.Key.Key_Return)
+        wait(app,lambda:w.item.id!=third)
+        assert set(w.catalog.assigned(third))=={tags['friends']}
     finally: w.close()
 
 

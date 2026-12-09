@@ -1,5 +1,9 @@
 # Validation — 8 December 2026
 
+## Existing-tag autocomplete fix — 9 December 2026
+
+The tag editor now retains a single completer and string model instead of replacing the completer during tag refresh. Enter finishes its completion event before committing and navigating, and duplicate navigation requests are coalesced. The regression types `food, friends`, advances, types `food` again with autocomplete visible, and then accepts `friends` through the popup. It checks tag reuse, saved assignments and exactly one advance. The full suite passed 11 tests. Test teardown disposes application windows while leaving autocomplete popup destruction to its Qt owner.
+
 ## New-workspace follow-up — 8 December 2026
 
 Full regression suite after this change: **10 passed**.

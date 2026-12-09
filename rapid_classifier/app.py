@@ -1,7 +1,7 @@
 import sys
 import threading
 from pathlib import Path
-from PySide6.QtCore import Qt,QUrl,QTimer,QThreadPool,QEvent,QSize
+from PySide6.QtCore import Qt,QUrl,QTimer,QThreadPool,QEvent,QSize,QStringListModel
 from PySide6.QtGui import QPixmap,QIcon,QShortcut,QKeySequence
 from PySide6.QtMultimedia import QMediaPlayer,QAudioOutput,QVideoSink
 from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QLabel,
@@ -48,7 +48,12 @@ class ClassifierWindow(QMainWindow):
         sidebar=QWidget(); side=QVBoxLayout(sidebar)
         side.addWidget(QLabel('TAGS FOR CURRENT MEDIA'))
         self.input=QLineEdit(); self.input.setPlaceholderText('Type one or more tags, separated by commas')
-        self.input.returnPressed.connect(self.review_next); side.addWidget(self.input)
+        self.tag_completion_model=QStringListModel(self)
+        self.tag_completer=QCompleter(self.tag_completion_model,self.input)
+        self.tag_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.input.setCompleter(self.tag_completer)
+        self.review_queued=False
+        self.input.returnPressed.connect(self.queue_review_next); side.addWidget(self.input)
         self.parent_tag=QComboBox(); side.addWidget(QLabel('Optional parent for new tags')); side.addWidget(self.parent_tag)
         side.addWidget(button('Add typed tags',self.commit_tags))
         self.tag_list=QListWidget(); self.tag_list.setMinimumHeight(160); self.tag_list.itemChanged.connect(self.tag_checked); side.addWidget(self.tag_list,1)
@@ -117,8 +122,7 @@ class ClassifierWindow(QMainWindow):
             self.filter_tags.addItem(filtered_entry)
         self.filter_tags.blockSignals(False)
         self.parent_tag.setCurrentIndex(max(0,self.parent_tag.findData(parent)))
-        completer=QCompleter(list(paths.values()),self.input); completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
-        self.input.setCompleter(completer)
+        self.tag_completion_model.setStringList(list(paths.values()))
         self.syncing=False
 
     def selected_tags(self):
@@ -219,6 +223,15 @@ class ClassifierWindow(QMainWindow):
         if not self.commit_tags(True): return
         next_id=self.rows[index+1]['id'] if index+1<len(self.rows) else self.item.id
         self.refresh_media(next_id)
+    def queue_review_next(self):
+        # Let Qt finish delivering the completion/Return event before rebuilding lists.
+        if self.review_queued: return
+        self.review_queued=True; identity=self.item.id if self.item else None
+        def advance():
+            self.review_queued=False
+            if self.closing or not self.item or self.item.id!=identity: return
+            self.tag_completer.popup().hide(); self.review_next(); self.input.setFocus()
+        QTimer.singleShot(0,advance)
     def update_labels(self):
         self.filename.setText(Path(self.item.path).name if self.item else 'No media')
         self.counter.setText(f'{self.strip.currentRow()+1 if self.item else 0} / {len(self.rows)}')
@@ -324,6 +337,10 @@ class ClassifierWindow(QMainWindow):
         task.signals.done.connect(lambda:self.jobs.discard(task)); self.pool.start(task)
 
     def eventFilter(self,watched,event):
+        if event.type()==QEvent.Type.KeyPress and event.key() in (Qt.Key.Key_Return,Qt.Key.Key_Enter) and watched is self.tag_completer.popup():
+            index=self.tag_completer.popup().currentIndex()
+            if index.isValid(): self.input.setText(str(index.data()))
+            self.tag_completer.popup().hide(); self.queue_review_next(); return True
         if event.type()!=QEvent.Type.KeyPress or QApplication.activeModalWidget() or not self.isActiveWindow(): return super().eventFilter(watched,event)
         if isinstance(QApplication.focusWidget(),(QLineEdit,QComboBox,QAbstractSpinBox,QSlider)): return super().eventFilter(watched,event)
         actions={Qt.Key.Key_Right:lambda:self.navigate(1),Qt.Key.Key_Left:lambda:self.navigate(-1),Qt.Key.Key_Return:self.review_next,
